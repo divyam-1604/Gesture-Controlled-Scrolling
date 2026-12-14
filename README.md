@@ -66,7 +66,7 @@ python app.py
 
 Make sure your webcam is connected and accessible.
 
-### 🎮 Gesture Controls
+###  Gesture Controls
 
 | Hand Gesture | Action |
 |---|---|
