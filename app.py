@@ -2,6 +2,7 @@
 import cv2
 import mediapipe as mp
 import pyautogui
+import threading
 import time
 
 PINCH_THRESHOLD = 0.05
@@ -41,110 +42,135 @@ mp_draw = mp.solutions.drawing_utils
 hands = mp_hands.Hands(
     max_num_hands=1,
     min_detection_confidence=0.7,
-    min_tracking_confidence=0.7
+    min_tracking_confidence=0.7,
+    model_complexity=0
 )
 
 # Open webcam
 cap = cv2.VideoCapture(0)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+if not cap.isOpened():
+    hands.close()
+    raise RuntimeError("Could not open webcam")
 
 # Increase this for faster scrolling
 SCROLL_SPEED = 100
 
-# Continuous scrolling direction
-scroll_direction = 0
-
 # Scroll timing
-last_scroll_time = 0
 SCROLL_INTERVAL = 0.025
 
-# Main loop
-while True:
+stop_event = threading.Event()
+frame_lock = threading.Lock()
+latest_frame = None
+worker_error = None
 
-    ret, frame = cap.read()
 
-    if not ret:
-        break
+def process_camera():
+    global latest_frame, worker_error
+    last_scroll_time = 0.0
 
-    frame = cv2.flip(frame, 1)
+    try:
+        while not stop_event.is_set():
+            ret, frame = cap.read()
+            if not ret:
+                raise RuntimeError("Could not read a frame from webcam")
 
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            frame = cv2.flip(frame, 1)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            result = hands.process(rgb)
 
-    result = hands.process(rgb)
+            scroll_direction = 0
+            gesture_status = "INDEX UP OR FIST DOWN"
 
-    scroll_direction = 0
-    gesture_status = "INDEX UP OR FIST DOWN"
+            if result.multi_hand_landmarks:
+                for hand_landmarks in result.multi_hand_landmarks:
+                    scroll_direction = get_scroll_direction(hand_landmarks.landmark)
 
-    if result.multi_hand_landmarks:
+                    if scroll_direction == 1:
+                        gesture_status = "INDEX FINGER: SCROLL UP"
+                    elif scroll_direction == -1:
+                        gesture_status = "FIST: SCROLL DOWN"
 
-        for hand_landmarks in result.multi_hand_landmarks:
+                    mp_draw.draw_landmarks(
+                        frame,
+                        hand_landmarks,
+                        mp_hands.HAND_CONNECTIONS
+                    )
 
-            landmarks = hand_landmarks.landmark
-            scroll_direction = get_scroll_direction(landmarks)
-
-            if scroll_direction == 1:
-                gesture_status = "INDEX FINGER: SCROLL UP"
-            elif scroll_direction == -1:
-                gesture_status = "FIST: SCROLL DOWN"
-            else:
-                gesture_status = "INDEX UP OR FIST DOWN"
-
-            # Draw hand landmarks
-            mp_draw.draw_landmarks(
+            cv2.putText(
                 frame,
-                hand_landmarks,
-                mp_hands.HAND_CONNECTIONS
+                gesture_status,
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 255, 0) if scroll_direction else (0, 0, 255),
+                2
             )
 
-    cv2.putText(
-        frame,
-        gesture_status,
-        (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (0, 255, 0) if scroll_direction else (0, 0, 255),
-        2
-    )
+            current_time = time.monotonic()
+            if (
+                scroll_direction != 0
+                and current_time - last_scroll_time >= SCROLL_INTERVAL
+            ):
+                pyautogui.scroll(scroll_direction * SCROLL_SPEED)
+                last_scroll_time = current_time
 
-    # CONTINUOUS SCROLLING
-    current_time = time.time()
-
-    if scroll_direction != 0:
-
-        if current_time - last_scroll_time >= SCROLL_INTERVAL:
-
-            pyautogui.scroll(
-                scroll_direction * SCROLL_SPEED
+            status = (
+                "SCROLLING UP" if scroll_direction == 1
+                else "SCROLLING DOWN" if scroll_direction == -1
+                else "STOPPED"
+            )
+            cv2.putText(
+                frame,
+                status,
+                (20, 85),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 255, 0),
+                2
             )
 
-            last_scroll_time = current_time
+            with frame_lock:
+                latest_frame = frame
+    except Exception as error:
+        with frame_lock:
+            worker_error = error
+    finally:
+        stop_event.set()
+        cap.release()
+        hands.close()
 
-    # Display status
-    if scroll_direction == 1:
-        status = "SCROLLING UP"
 
-    elif scroll_direction == -1:
-        status = "SCROLLING DOWN"
+worker = threading.Thread(target=process_camera, daemon=True)
+worker.start()
 
-    else:
-        status = "STOPPED"
+try:
+    last_display_time = 0.0
+    while not stop_event.is_set():
+        with frame_lock:
+            frame = latest_frame
+            error = worker_error
 
-    cv2.putText(
-        frame,
-        status,
-        (20, 85),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (255, 255, 0),
-        2
-    )
+        if error is not None:
+            break
 
-    cv2.imshow("Gesture Controlled Scroll", frame)
+        current_time = time.monotonic()
+        if frame is not None and current_time - last_display_time >= 1 / 30:
+            cv2.imshow("Gesture Controlled Scroll", frame)
+            last_display_time = current_time
 
-    # Press Q to exit
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            stop_event.set()
+            break
 
-# Release resources
-cap.release()
-hands.close()
-cv2.destroyAllWindows()
+        time.sleep(0.005)
+finally:
+    stop_event.set()
+    worker.join()
+    cv2.destroyAllWindows()
+
+if worker_error is not None:
+    raise RuntimeError("Gesture camera processing stopped") from worker_error
